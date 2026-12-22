@@ -1,0 +1,200 @@
+"""单轮编排：找视频、抽帧、两侧识别、比对、落盘、上传、记账。"""
+import datetime
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from app.compare import match_boxes
+from app.config import Settings
+from app.dedup import Deduper
+from app.discovery import Video, find_videos
+from app.pt_detector import PtDetector
+from app.render import render_compare
+from app.sampler import VideoError, iter_frames
+from app.state import ProcessedStore
+from app.uploader import WebDavUploader, save_pair
+from app.vlx_seek import VlxDead, VlxSeek
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RoundStats:
+    """一轮的统计。
+
+    Attributes:
+        videos: 处理完的视频数。
+        frames: 抽样帧数。
+        mismatches: 不一致帧数（含 VLX 截断/报错的帧）。
+        flagged: 其中 VLX 截断或报错的帧数。
+        deduped: 因与上一张相似而未上传的不一致帧数。
+        uploaded: 本轮上传成功的图片数。
+        upload_failed: 最近一次上传后仍留在待传目录的图片数。
+        paused: 是否因超过时长上限而暂停。
+        remaining: 暂停时尚未处理的视频数。
+    """
+
+    videos: int = 0
+    frames: int = 0
+    mismatches: int = 0
+    flagged: int = 0
+    deduped: int = 0
+    uploaded: int = 0
+    upload_failed: int = 0
+    paused: bool = False
+    remaining: int = 0
+
+
+def _process_video(video: Video, settings: Settings, pt: PtDetector,
+                   vlx: VlxSeek, outbox: Path) -> Tuple[int, int, int, int]:
+    """处理一个视频，把放行的不一致帧写入待传目录。
+
+    两侧识别用的是同一个帧对象，中间不落盘、不重新编码。
+
+    Returns:
+        (抽样帧数, 不一致帧数, 其中截断/报错帧数, 去重拦下的帧数)。
+
+    Raises:
+        VideoError: 视频打不开、解码失败或一帧都没有。
+        VlxDead: VLX-Seek 子进程不可用。
+        OSError: 图片写入失败。
+    """
+    deduper = Deduper(settings.hamming_threshold)
+    frames = mismatches = flagged = deduped = 0
+    for index, frame in iter_frames(video.path, settings.frame_interval):
+        frames += 1
+        pt_boxes = pt.predict(frame)
+        result = vlx.predict(frame, settings.vlx_keywords)
+        match = match_boxes(pt_boxes, result.boxes, settings.iou_threshold)
+        if match.consistent and result.flag is None:
+            continue
+        mismatches += 1
+        flagged += result.flag is not None
+        if not deduper.should_upload(video.name, frame):
+            deduped += 1
+            continue
+        compare = render_compare(
+            frame, pt_boxes, result.boxes, match, result.flag)
+        save_pair(outbox, video.date, f"{video.name}_f{index}", frame,
+                  compare)
+    if frames == 0:
+        raise VideoError(f"视频里没有可解码的帧：{video.path}")
+    return frames, mismatches, flagged, deduped
+
+
+def _flush(uploader: WebDavUploader, outbox: Path,
+           stats: RoundStats) -> None:
+    """上传待传目录并更新统计。"""
+    ok, failed = uploader.flush(outbox)
+    stats.uploaded += ok
+    stats.upload_failed = failed
+
+
+def _run_videos(settings: Settings, pending: List[Video], pt: PtDetector,
+                vlx_factory: Callable[[], VlxSeek],
+                uploader: WebDavUploader, store: ProcessedStore,
+                stats: RoundStats,
+                over_budget: Callable[[], bool]) -> None:
+    """逐个处理待处理视频。
+
+    VLX-Seek 子进程失效时重启一次并重做当前视频，本轮内再次失效则
+    放弃本轮；无论如何结束时都关闭子进程以释放显存。
+
+    Raises:
+        VlxDead: 子进程在本轮内第二次失效，或重启失败。
+    """
+    outbox = settings.data_dir / "outbox"
+    vlx = vlx_factory()
+    restarted = False
+    try:
+        index = 0
+        while index < len(pending):
+            video = pending[index]
+            if over_budget():
+                stats.paused = True
+                stats.remaining = len(pending) - index
+                logger.warning("本轮已超过时长上限，暂停；剩余 %d 个视频"
+                               "留到下一轮处理", stats.remaining)
+                return
+            try:
+                counts = _process_video(video, settings, pt, vlx, outbox)
+            except VideoError as exc:
+                logger.error("视频处理失败，已跳过（下一轮会重试）：%s", exc)
+                index += 1
+                continue
+            except VlxDead as exc:
+                if restarted:
+                    raise
+                restarted = True
+                logger.error("VLX-Seek 子进程失效，重启后重做 %s：%s",
+                             video.rel, exc)
+                vlx.close()
+                vlx = vlx_factory()
+                continue
+            frames, mismatches, flagged, deduped = counts
+            stats.videos += 1
+            stats.frames += frames
+            stats.mismatches += mismatches
+            stats.flagged += flagged
+            stats.deduped += deduped
+            _flush(uploader, outbox, stats)
+            store.add(video.rel, frames, mismatches)
+            logger.info("完成 %s：抽样 %d 帧，不一致 %d（截断/报错 %d），"
+                        "去重拦下 %d", video.rel, frames, mismatches,
+                        flagged, deduped)
+            index += 1
+    finally:
+        vlx.close()
+
+
+def run_round(settings: Settings, max_date: Optional[datetime.date],
+              max_hours: Optional[float] = None,
+              pt_factory: Optional[Callable[[], PtDetector]] = None,
+              vlx_factory: Optional[Callable[[], VlxSeek]] = None,
+              uploader: Optional[WebDavUploader] = None,
+              clock: Callable[[], float] = time.monotonic) -> RoundStats:
+    """跑一轮检测。
+
+    Args:
+        settings: 运行配置。
+        max_date: 只处理录制日期不晚于该日的视频；None 表示全部。
+        max_hours: 本轮时长上限（小时）。超过后在视频之间暂停，剩余
+            视频没有已处理记录，下一轮自动接着处理；None 表示不限。
+        pt_factory: 构造 pt 检测器；None 时按配置构造。
+        vlx_factory: 构造 VLX-Seek 封装；None 时按配置构造。
+        uploader: 上传器；None 时按配置构造。
+        clock: 单调时钟，测试可注入。
+
+    Returns:
+        本轮统计。
+
+    Raises:
+        VlxDead: VLX-Seek 子进程无法启动，或在本轮内两次失效。
+        ConfigError: pt 权重文件不存在。
+        OSError: 视频根目录不可读，或数据目录写入失败。
+    """
+    started = clock()
+    stats = RoundStats()
+    uploader = uploader or WebDavUploader(settings)
+    _flush(uploader, settings.data_dir / "outbox", stats)
+    store = ProcessedStore(settings.data_dir / "processed.jsonl")
+    found = find_videos(settings.video_root, settings.dock_sns, max_date,
+                        time.time())
+    pending = [v for v in found if not store.contains(v.rel)]
+    logger.info("找到 %d 个符合条件的视频，其中 %d 个待处理",
+                len(found), len(pending))
+    if not pending:
+        return stats
+    pt = pt_factory() if pt_factory else PtDetector(settings.pt_models)
+    make_vlx = vlx_factory or (lambda: VlxSeek(settings))
+
+    def over_budget() -> bool:
+        return (max_hours is not None
+                and clock() - started > max_hours * 3600)
+
+    _run_videos(settings, pending, pt, make_vlx, uploader, store, stats,
+                over_budget)
+    logger.info("本轮结束：%s", stats)
+    return stats

@@ -1,0 +1,289 @@
+"""单轮编排测试：两侧检测器与上传器都用假的，视频为合成小视频。"""
+import datetime
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import pytest
+
+from app.pipeline import run_round
+from app.types import Box, VlxResult
+from app.vlx_seek import VlxDead
+from helpers import gray_frames, make_settings, write_video
+
+SN = "DOCK1"
+GAUGE = Box("draft_scale", (5, 5, 30, 40))
+DIGIT = Box("8", (10, 10, 20, 20))
+
+
+class FakePt:
+    """固定返回水尺和数字各一个框。"""
+
+    def __init__(self, log: list) -> None:
+        self._log = log
+
+    def predict(self, frame: np.ndarray) -> List[Box]:
+        self._log.append(("pt", id(frame)))
+        return [GAUGE, DIGIT]
+
+
+class FakeVlx:
+    """按 behavior 回调决定每次 predict 的结果。"""
+
+    def __init__(self, log: list, behavior: Callable[[], VlxResult]) -> None:
+        self._log = log
+        self._behavior = behavior
+        self.closed = False
+
+    def predict(self, frame: np.ndarray, keywords: dict) -> VlxResult:
+        self._log.append(("vlx", id(frame)))
+        return self._behavior()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeUploader:
+    """不联网的上传器：记录调用，返回固定结果，不动文件。"""
+
+    def __init__(self, log: list, result: Tuple[int, int] = (0, 0)) -> None:
+        self._log = log
+        self._result = result
+
+    def flush(self, outbox: Path) -> Tuple[int, int]:
+        self._log.append(("flush", 0))
+        return self._result
+
+
+class Harness:
+    """一轮运行所需的全部假件。"""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.settings = make_settings(tmp_path, dock_sns=(SN,))
+        self.log: list = []
+        self.behavior: Callable[[], VlxResult] = self.same
+        self.vlxs: List[FakeVlx] = []
+        self.pt_count = 0
+        self.uploader = FakeUploader(self.log)
+
+    @staticmethod
+    def same() -> VlxResult:
+        return VlxResult([GAUGE, DIGIT], None)
+
+    @staticmethod
+    def missing_digit() -> VlxResult:
+        return VlxResult([GAUGE], None)
+
+    def add_video(self, day: str = "20261221", name: str = "main_1",
+                  frames: Optional[list] = None) -> Path:
+        path = (self.settings.video_root / f"{SN}_{day}-010203" / "video"
+                / f"{name}.mp4")
+        write_video(path, frames or gray_frames(150))
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        return path
+
+    def _pt(self) -> FakePt:
+        self.pt_count += 1
+        return FakePt(self.log)
+
+    def _vlx(self) -> FakeVlx:
+        self.vlxs.append(FakeVlx(self.log, lambda: self.behavior()))
+        return self.vlxs[-1]
+
+    def run(self, max_date: Optional[datetime.date] = None, **kwargs):
+        return run_round(self.settings, max_date, pt_factory=self._pt,
+                         vlx_factory=self._vlx, uploader=self.uploader,
+                         **kwargs)
+
+    def outbox_files(self) -> List[str]:
+        box = self.settings.data_dir / "outbox"
+        return sorted(p.relative_to(box).as_posix()
+                      for p in box.rglob("*.jpg"))
+
+    def processed(self) -> List[str]:
+        path = self.settings.data_dir / "processed.jsonl"
+        if not path.exists():
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line)["rel"] for line in fh]
+
+
+@pytest.fixture
+def h(tmp_path: Path) -> Harness:
+    return Harness(tmp_path)
+
+
+def test_consistent_video_saves_nothing(h: Harness) -> None:
+    h.add_video()
+    stats = h.run()
+    assert h.outbox_files() == []
+    assert h.processed() == [f"{SN}_20261221-010203/video/main_1.mp4"]
+    assert (stats.videos, stats.frames, stats.mismatches) == (1, 3, 0)
+
+
+def test_mismatch_saved(h: Harness) -> None:
+    h.add_video()
+    h.behavior = h.missing_digit
+    h.run()
+    assert h.outbox_files() == ["20261221/compare/main_1_f0.jpg",
+                                "20261221/origin/main_1_f0.jpg"]
+    box = h.settings.data_dir / "outbox" / "20261221"
+    origin = cv2.imread(str(box / "origin" / "main_1_f0.jpg"))
+    compare = cv2.imread(str(box / "compare" / "main_1_f0.jpg"))
+    assert compare.shape[1] == 2 * origin.shape[1]
+    assert compare.shape[0] == origin.shape[0]
+
+
+def test_same_frame_object(h: Harness) -> None:
+    h.add_video()
+    h.run()
+    pt_ids = [i for kind, i in h.log if kind == "pt"]
+    vlx_ids = [i for kind, i in h.log if kind == "vlx"]
+    assert len(pt_ids) == 3
+    assert pt_ids == vlx_ids
+
+
+def test_flagged_frame_saved(h: Harness) -> None:
+    h.add_video()
+    h.behavior = lambda: VlxResult([GAUGE, DIGIT], "truncated")
+    stats = h.run()
+    assert len(h.outbox_files()) == 2
+    assert stats.flagged == 3
+    assert stats.mismatches == 3
+
+
+def test_dedup_applies_only_to_upload(h: Harness) -> None:
+    h.add_video(frames=[np.full((48, 64, 3), 90, np.uint8)] * 150)
+    h.behavior = h.missing_digit
+    stats = h.run()
+    assert stats.mismatches == 3
+    assert stats.deduped == 2
+    assert len(h.outbox_files()) == 2      # 一对图
+
+
+def test_processed_video_skipped(h: Harness) -> None:
+    h.add_video()
+    h.run()
+    stats = h.run()
+    assert h.pt_count == 1
+    assert len(h.vlxs) == 1
+    assert stats.videos == 0
+
+
+def test_corrupt_video_not_marked(h: Harness) -> None:
+    good = h.add_video(name="main_2")
+    bad = good.with_name("main_1.mp4")
+    bad.write_text("not a video", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(bad, (old, old))
+    h.run()
+    assert h.processed() == [f"{SN}_20261221-010203/video/main_2.mp4"]
+
+
+def test_max_date_filter(h: Harness) -> None:
+    h.add_video(day="20261221")
+    stats = h.run(max_date=datetime.date(2026, 12, 20))
+    assert stats.videos == 0
+    assert h.pt_count == 0
+
+
+def _clock_jumping_after_first_video(h: Harness) -> Callable[[], float]:
+    """假时钟：第一个视频的帧一处理完就跳到 8 小时零 1 秒。"""
+    now = {"t": 0.0}
+    inner = h.behavior
+
+    def behavior() -> VlxResult:
+        now["t"] = 8 * 3600 + 1
+        return inner()
+    h.behavior = behavior
+    return lambda: now["t"]
+
+
+def test_pause_after_budget(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    stats = h.run(max_hours=8, clock=_clock_jumping_after_first_video(h))
+    assert h.processed() == [f"{SN}_20261221-010203/video/main_1.mp4"]
+    assert stats.paused is True
+    assert stats.remaining == 1
+    assert h.vlxs[0].closed
+
+
+def test_resume_after_pause(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    h.run(max_hours=8, clock=_clock_jumping_after_first_video(h))
+    h.log.clear()
+    stats = h.run(max_hours=8)
+    assert [r.rsplit("/", 1)[1] for r in h.processed()] == [
+        "main_1.mp4", "main_2.mp4"]
+    assert stats.videos == 1
+    assert stats.paused is False
+    assert len([1 for kind, _ in h.log if kind == "pt"]) == 3
+
+
+def test_no_budget_when_max_hours_none(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    stats = h.run(clock=_clock_jumping_after_first_video(h))
+    assert len(h.processed()) == 2
+    assert stats.paused is False
+
+
+def test_vlx_restart_once(h: Harness) -> None:
+    h.add_video()
+    calls = {"n": 0}
+
+    def behavior() -> VlxResult:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise VlxDead("gone")
+        return h.same()
+    h.behavior = behavior
+    stats = h.run()
+    assert len(h.vlxs) == 2
+    assert h.vlxs[0].closed and h.vlxs[1].closed
+    assert len(h.processed()) == 1
+    assert stats.frames == 3               # 重做的视频不重复计数
+
+
+def test_vlx_dead_twice_raises(h: Harness) -> None:
+    h.add_video()
+
+    def behavior() -> VlxResult:
+        raise VlxDead("gone")
+    h.behavior = behavior
+    with pytest.raises(VlxDead):
+        h.run()
+    assert h.processed() == []
+    assert len(h.vlxs) == 2
+    assert all(v.closed for v in h.vlxs)
+
+
+def test_upload_failure_does_not_stop(h: Harness) -> None:
+    h.add_video()
+    h.behavior = h.missing_digit
+    h.uploader = FakeUploader(h.log, (0, 2))
+    stats = h.run()
+    assert len(h.outbox_files()) == 2
+    assert stats.upload_failed == 2
+    assert len(h.processed()) == 1
+
+
+def test_outbox_flushed_at_start(h: Harness) -> None:
+    h.add_video()
+    h.run()
+    assert h.log[0][0] == "flush"
+    assert h.log[-1][0] == "flush"         # 每个视频结束后再传一次
+
+
+def test_empty_root_is_fine(h: Harness) -> None:
+    h.settings.video_root.mkdir(parents=True)
+    stats = h.run()
+    assert stats.videos == 0
+    assert h.pt_count == 0
