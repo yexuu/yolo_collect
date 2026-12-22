@@ -1,0 +1,12 @@
+.git
+.superpowers
+.pytest_cache
+**/__pycache__
+config/config.ini
+data
+dist
+docs
+log
+models
+test
+tests
