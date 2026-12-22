@@ -37,7 +37,7 @@
   `<机场SN>_<YYYYMMDD-HHMMSS>/video/main_<毫秒时间戳>.mp4`；
   另有 `pending_all/pending_<ts>/video/...`，不处理。
   目录名时间为北京时间（已与 mp4 文件名时间戳核对）。
-- 现有模型（`wdm/yolo`）：`skyx-ship2.0.2.pt` 检测，类别 `draft_scale`；
+- 现有模型（`wdm/yolo`）：`skyx-ship2.0.3.pt` 检测，类别 `draft_scale`；
   `skyx-digits2.0.1.pt` 检测，类别 `0`-`9`、`M`。
 - VLX-Seek 需要 transformers 5.x，必须在独立 venv 的子进程里跑。
   `wdm/yolo/yolo_auto_label` 已有可用实现：
@@ -147,9 +147,14 @@ VLX-Seek 输出被截断（`truncated=true`）或该帧推理报错时，
     （CUDA 13，DGX Spark arm64；x86 机器可通过 `BASE_IMAGE` 覆盖）。
 14. **VLX 代码复用方式**：把 `third_party/vlx_seek/`、`vlx_worker.py`
     与主进程端封装拷入本项目并按需裁剪，不跨项目引用。
-15. **单视频出错**（文件损坏、解码失败）：记 ERROR，跳过该视频，
-    不记入已处理，继续下一个。VLX 子进程崩溃：重启一次，仍失败则
-    本轮终止并以非零码退出。
+15. **单视频出错**（文件损坏、解码失败、推理异常）：记 ERROR，跳过该
+    视频，不记入已处理，继续下一个；该视频已生成的图片先放暂存目录，
+    整段成功才进入待传目录，失败则丢弃。读出的帧数明显少于文件声明
+    的帧数时记 WARNING，按已读出的部分处理并记为已处理。VLX 子进程
+    崩溃：重启并重做当前视频，再次崩溃则跳过该视频；连续两个视频都
+    如此则本轮终止（全量模式以非零码退出，定时模式等下一轮）。
+16. **上传熔断**：一次上传中连续 3 个文件失败即停止，其余留到下次，
+    不占用检测时间。
 
 ## 7. 配置草案（`config/config.ini`）
 
@@ -173,7 +178,7 @@ max_round_hours = 8
 iou_threshold = 0.5
 
 [pt:ship]
-path = /models/pt/skyx-ship2.0.2.pt
+path = /models/pt/skyx-ship2.0.3.pt
 conf = 0.25
 ; pt 类别名 = 统一类别名
 classes = draft_scale=draft_scale

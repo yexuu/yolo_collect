@@ -29,8 +29,15 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# 系统自带的 pip 24.0 遇到下载中断会把半个文件当成完整文件，报哈希不符；
+# 先升到支持断点续传的版本（装到 /usr/local，不动 apt 装的那份）
+RUN python3 -m pip install --timeout 120 --retries 5 --ignore-installed \
+      'pip>=25.1' \
+    && python3 -m pip --version
+ENV PIP_RESUME_RETRIES=20 PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=5
+
 # torch 必须是带 CUDA 的版本；把版本写进约束文件，后续安装不得改动它
-RUN python3 -m pip install --timeout 120 --retries 5 \
+RUN python3 -m pip install \
       torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} \
     && python3 -c "import torch; \
 print('torch', torch.__version__, 'cuda', torch.version.cuda, \
@@ -41,12 +48,12 @@ assert torch.version.cuda, 'torch 不是 CUDA 版本'" \
 
 WORKDIR /app
 COPY requirements.txt requirements-vlx.txt ./
-RUN python3 -m pip install --timeout 120 --retries 5 \
+RUN python3 -m pip install \
       -c /opt/constraints.txt -r requirements.txt \
     && python3 -c "import torch, ultralytics, cv2, requests"
 
 RUN python3 -m venv --system-site-packages /opt/vlx_venv \
-    && /opt/vlx_venv/bin/pip install --timeout 120 --retries 5 \
+    && python3 -m pip --python /opt/vlx_venv/bin/python install \
       -c /opt/constraints.txt -r requirements-vlx.txt \
     && /opt/vlx_venv/bin/python -c \
       "import transformers.models.qwen3_5, timm, einops, cv2; print(transformers.__version__)"

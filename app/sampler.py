@@ -2,11 +2,17 @@
 
 不使用跳转定位：部分 mp4 跳转后落在关键帧上，得到的不是指定序号的帧。
 """
+import logging
 from pathlib import Path
 from typing import Iterator, Tuple
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger(__name__)
+
+# 读出的帧数低于文件声明帧数的这个比例时，认为视频损坏或不完整
+COMPLETE_RATIO = 0.98
 
 
 class VideoError(Exception):
@@ -40,5 +46,9 @@ def iter_frames(video: Path,
                     raise VideoError(f"第 {index} 帧解码失败：{video}")
                 yield index, frame
             index += 1
+        declared = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if index < declared * COMPLETE_RATIO:
+            logger.warning("视频可能损坏或不完整：声明 %d 帧，只读出 %d 帧，"
+                           "之后的内容未检测：%s", declared, index, video)
     finally:
         capture.release()

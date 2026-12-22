@@ -247,3 +247,20 @@ def test_head_without_length_keeps_file(tmp_path: Path,
     uploader, _ = _uploader(tmp_path, handler)
     assert uploader.flush(outbox) == (0, 2)
     assert len(_files(outbox)) == 2
+
+
+def test_flush_gives_up_when_server_is_down(tmp_path: Path,
+                                            outbox: Path) -> None:
+    for n in range(4):
+        save_pair(outbox, DAY, f"main_2_f{n}",
+                  np.zeros((48, 64, 3), np.uint8),
+                  np.zeros((48, 128, 3), np.uint8))
+    calls = {"n": 0}
+
+    def handler(method: str, url: str, kwargs: dict) -> SimpleNamespace:
+        calls["n"] += 1
+        raise requests.exceptions.ConnectionError("down")
+    uploader, _ = _uploader(tmp_path, handler)
+    assert uploader.flush(outbox) == (0, 10)
+    assert calls["n"] == 9                 # 连续失败 3 个文件（各 3 次）就停
+    assert len(_files(outbox)) == 10

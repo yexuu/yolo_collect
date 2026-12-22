@@ -1,10 +1,14 @@
 """单轮编排：找视频、抽帧、两侧识别、比对、落盘、上传、记账。"""
 import datetime
 import logging
+import os
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
+
+import cv2
 
 from app.compare import match_boxes
 from app.config import Settings
@@ -47,9 +51,12 @@ class RoundStats:
     remaining: int = 0
 
 
+Counts = Tuple[int, int, int, int]
+
+
 def _process_video(video: Video, settings: Settings, pt: PtDetector,
-                   vlx: VlxSeek, outbox: Path) -> Tuple[int, int, int, int]:
-    """处理一个视频，把放行的不一致帧写入待传目录。
+                   vlx: VlxSeek, outbox: Path) -> Counts:
+    """处理一个视频，把放行的不一致帧写入 outbox 指定的目录。
 
     两侧识别用的是同一个帧对象，中间不落盘、不重新编码。
 
@@ -92,61 +99,103 @@ def _flush(uploader: WebDavUploader, outbox: Path,
     stats.upload_failed = failed
 
 
+def _record(stats: RoundStats, video: Video, counts: Counts) -> None:
+    """把一个视频的统计并入本轮统计并记日志。"""
+    frames, mismatches, flagged, deduped = counts
+    stats.videos += 1
+    stats.frames += frames
+    stats.mismatches += mismatches
+    stats.flagged += flagged
+    stats.deduped += deduped
+    logger.info("完成 %s：抽样 %d 帧，不一致 %d（截断/报错 %d），"
+                "去重拦下 %d", video.rel, frames, mismatches, flagged,
+                deduped)
+
+
+def _promote(staging: Path, outbox: Path) -> None:
+    """把暂存目录里的图片移入待传目录。
+
+    Raises:
+        OSError: 移动失败。
+    """
+    for src in sorted(staging.rglob("*.jpg")):
+        dst = outbox / src.relative_to(staging)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, dst)
+
+
+def _try_video(video: Video, settings: Settings, pt: PtDetector,
+               vlx: VlxSeek, vlx_factory: Callable[[], VlxSeek],
+               staging: Path) -> Tuple[Optional[Counts], VlxSeek, bool]:
+    """处理一个视频，图片先写暂存目录；出错只影响这一个视频。
+
+    VLX-Seek 子进程失效时重启并重做一次，再次失效则放弃该视频。
+
+    Returns:
+        (统计或 None, 当前可用的 VLX-Seek, 是否因子进程两次失效而放弃)。
+
+    Raises:
+        VlxDead: 子进程重启失败。
+        OSError: 图片写入失败（如磁盘满），继续跑没有意义。
+    """
+    for attempt in (1, 2):
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            return _process_video(video, settings, pt, vlx, staging), \
+                vlx, False
+        except VlxDead as exc:
+            logger.error("VLX-Seek 子进程失效（%s 第 %d 次），重启：%s",
+                         video.rel, attempt, exc)
+            vlx.close()
+            vlx = vlx_factory()
+        except (VideoError, RuntimeError, cv2.error) as exc:
+            logger.error("视频处理失败，已跳过（下一轮会重试）：%s：%s: %s",
+                         video.rel, type(exc).__name__, exc)
+            return None, vlx, False
+    logger.error("%s 两次让 VLX-Seek 子进程失效，已跳过", video.rel)
+    return None, vlx, True
+
+
 def _run_videos(settings: Settings, pending: List[Video], pt: PtDetector,
                 vlx_factory: Callable[[], VlxSeek],
                 uploader: WebDavUploader, store: ProcessedStore,
                 stats: RoundStats,
                 over_budget: Callable[[], bool]) -> None:
-    """逐个处理待处理视频。
-
-    VLX-Seek 子进程失效时重启一次并重做当前视频，本轮内再次失效则
-    放弃本轮；无论如何结束时都关闭子进程以释放显存。
+    """逐个处理待处理视频；结束时关闭子进程以释放显存。
 
     Raises:
-        VlxDead: 子进程在本轮内第二次失效，或重启失败。
+        VlxDead: 子进程重启失败，或连续两个视频都因它失效而放弃
+            （说明问题在 VLX-Seek 本身而不在某个视频）。
     """
     outbox = settings.data_dir / "outbox"
+    staging = settings.data_dir / "staging"
     vlx = vlx_factory()
-    restarted = False
+    dead_streak = 0
     try:
-        index = 0
-        while index < len(pending):
-            video = pending[index]
+        for index, video in enumerate(pending):
             if over_budget():
                 stats.paused = True
                 stats.remaining = len(pending) - index
                 logger.warning("本轮已超过时长上限，暂停；剩余 %d 个视频"
                                "留到下一轮处理", stats.remaining)
                 return
-            try:
-                counts = _process_video(video, settings, pt, vlx, outbox)
-            except VideoError as exc:
-                logger.error("视频处理失败，已跳过（下一轮会重试）：%s", exc)
-                index += 1
+            counts, vlx, gave_up = _try_video(
+                video, settings, pt, vlx, vlx_factory, staging)
+            if gave_up:
+                dead_streak += 1
+                if dead_streak >= 2:
+                    raise VlxDead("连续两个视频都让 VLX-Seek 子进程失效")
+            if counts is None:
                 continue
-            except VlxDead as exc:
-                if restarted:
-                    raise
-                restarted = True
-                logger.error("VLX-Seek 子进程失效，重启后重做 %s：%s",
-                             video.rel, exc)
-                vlx.close()
-                vlx = vlx_factory()
-                continue
-            frames, mismatches, flagged, deduped = counts
-            stats.videos += 1
-            stats.frames += frames
-            stats.mismatches += mismatches
-            stats.flagged += flagged
-            stats.deduped += deduped
+            dead_streak = 0
+            _promote(staging, outbox)
+            # 先记账再上传：上传很慢时进程被重启也不会重做这个视频
+            store.add(video.rel, counts[0], counts[1])
+            _record(stats, video, counts)
             _flush(uploader, outbox, stats)
-            store.add(video.rel, frames, mismatches)
-            logger.info("完成 %s：抽样 %d 帧，不一致 %d（截断/报错 %d），"
-                        "去重拦下 %d", video.rel, frames, mismatches,
-                        flagged, deduped)
-            index += 1
     finally:
         vlx.close()
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def run_round(settings: Settings, max_date: Optional[datetime.date],
@@ -171,7 +220,7 @@ def run_round(settings: Settings, max_date: Optional[datetime.date],
         本轮统计。
 
     Raises:
-        VlxDead: VLX-Seek 子进程无法启动，或在本轮内两次失效。
+        VlxDead: VLX-Seek 子进程无法启动，或连续两个视频都让它失效。
         ConfigError: pt 权重文件不存在。
         OSError: 视频根目录不可读，或数据目录写入失败。
     """

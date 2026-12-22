@@ -22,6 +22,7 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 
 JPEG_QUALITY = 95
+MAX_FAILURE_STREAK = 3
 # 201 新建；其余表示目录已存在（Cloudreve V3 实测会返回 405/409/301/302）
 _MKCOL_OK = (201, 405, 409, 301, 302)
 _PUT_OK = (200, 201, 204)
@@ -208,7 +209,9 @@ class WebDavUploader:
             outbox: 待传目录。
 
         Returns:
-            (成功数, 失败数)。未配置 base_url 时不上传，返回 (0, 0)。
+            (成功数, 仍留在待传目录的数量)。未配置 base_url 时不上传，
+            返回 (0, 0)。连续 MAX_FAILURE_STREAK 个文件失败即停止本次
+            上传，避免服务器不可用时把检测时间耗在重试上。
         """
         files = sorted(outbox.rglob("*.jpg")) if outbox.is_dir() else []
         if not files:
@@ -218,13 +221,19 @@ class WebDavUploader:
                 "未配置 [cloudreve] base_url，%d 张图片留在 %s，未上传",
                 len(files), outbox)
             return 0, 0
-        ok = failed = 0
+        ok = streak = 0
         for path in files:
             rel = path.relative_to(outbox).as_posix()
             if self._upload_with_retry(path, rel):
                 path.unlink()
                 ok += 1
-            else:
-                failed += 1
-        logger.info("上传完成：成功 %d，失败 %d", ok, failed)
+                streak = 0
+                continue
+            streak += 1
+            if streak >= MAX_FAILURE_STREAK:
+                logger.error("连续 %d 个文件上传失败，服务器可能不可用，"
+                             "本次不再继续，其余留到下次补传", streak)
+                break
+        failed = len(files) - ok
+        logger.info("上传完成：成功 %d，未传 %d", ok, failed)
         return ok, failed

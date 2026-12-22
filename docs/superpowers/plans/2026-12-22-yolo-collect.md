@@ -612,7 +612,7 @@ tests/
   具备时停下来报告，不自行安装大依赖。
 - [ ] **Step 2:** 写 `config/config.ini`：`video_root` 指向 `test/`，
   `data_dir = ./data`，pt 指向
-  `/home/josephzhou/AIProject/wdm/yolo/yolo_shuichi/skyx-ship2.0.2.pt`
+  `/home/josephzhou/AIProject/wdm/yolo/yolo_shuichi/skyx-ship2.0.3.pt`
   与 `/home/josephzhou/AIProject/wdm/yolo/yolo_digits/skyx-digits2.0.1.pt`，
   VLX 权重指向 `/home/josephzhou/AIProject/wdm/weights/vlx_seek/`，
   `run_time` 留空，`dav_base_url` 留空（只落盘不上传）。

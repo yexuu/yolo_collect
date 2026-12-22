@@ -67,6 +67,9 @@ cmd_build() {
     need_docker
     [[ -f "$ROOT/docker/Dockerfile" ]] \
         || die "缺少 docker/Dockerfile，build 需在源码目录执行"
+    # 构建参数会留在镜像历史和环境变量里，带凭据的源地址会随镜像泄露
+    [[ "${PIP_INDEX_URL:-}" != *://*@* ]] \
+        || die "PIP_INDEX_URL 不能带用户名密码（会被写进镜像）"
     log "构建镜像 $IMAGE（架构 $(uname -m)）"
     docker build -t "$IMAGE" -f "$ROOT/docker/Dockerfile" \
         ${BASE_IMAGE:+--build-arg BASE_IMAGE="$BASE_IMAGE"} \
@@ -80,6 +83,8 @@ cmd_pack() {
         models_src="${2:?--with-models 需要模型根目录}"
         command -v rsync >/dev/null || die "拷贝模型需要 rsync"
         check_models "$models_src"    # 构建前先校验，避免构建导出后才失败
+    elif [[ $# -gt 0 ]]; then
+        die "未知参数：$1（只支持 --with-models DIR）"
     fi
     out="$ROOT/dist/${APP}_${VERSION}_$(arch_name)"
     [[ -e "$out" ]] && die "输出目录已存在，请先移走：$out"
@@ -93,8 +98,8 @@ cmd_pack() {
     if [[ -n "$models_src" ]]; then
         log "拷贝模型（约 20G）"
         mkdir -p "$out/models/pt" "$out/models/vlx_seek"
-        rsync -a "$models_src"/pt/*.pt "$out/models/pt/"
-        rsync -a --exclude '.cache' "$models_src/vlx_seek/" \
+        rsync -aL "$models_src"/pt/*.pt "$out/models/pt/"
+        rsync -aL --exclude '.cache' "$models_src/vlx_seek/" \
             "$out/models/vlx_seek/"
         log "部署包已生成（含模型）：$out"
     else
@@ -128,6 +133,12 @@ cmd_start() {
     data="$(abs_path "$(ini_get deploy data_dir "$CFG")")"
     run_time="$(ini_get schedule run_time "$CFG")"
     [[ -n "$name" ]] || die "config.ini [deploy] 缺少 container_name"
+    [[ -n "$(ini_get deploy models_dir "$CFG")" ]] \
+        || die "config.ini [deploy] 缺少 models_dir"
+    [[ -n "$(ini_get deploy data_dir "$CFG")" ]] \
+        || die "config.ini [deploy] 缺少 data_dir"
+    # 相对路径会被 docker 当成卷名，挂进去的是空卷
+    [[ "$videos" == /* ]] || die "[deploy] video_dir 必须是绝对路径：$videos"
     [[ -d "$videos" ]] || die "视频目录不存在：$videos（[deploy] video_dir）"
     check_models "$models"
     mkdir -p "$data"

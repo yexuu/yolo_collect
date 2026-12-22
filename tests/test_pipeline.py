@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from app.pipeline import run_round
+from app.sampler import VideoError
 from app.types import Box, VlxResult
 from app.vlx_seek import VlxDead
 from helpers import gray_frames, make_settings, write_video
@@ -252,8 +253,28 @@ def test_vlx_restart_once(h: Harness) -> None:
     assert stats.frames == 3               # 重做的视频不重复计数
 
 
-def test_vlx_dead_twice_raises(h: Harness) -> None:
-    h.add_video()
+def test_vlx_dead_twice_skips_video(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    calls = {"n": 0}
+
+    def behavior() -> VlxResult:
+        calls["n"] += 1
+        if calls["n"] <= 2:                # 第一个视频两次都让子进程失效
+            raise VlxDead("gone")
+        return h.same()
+    h.behavior = behavior
+    stats = h.run()
+    assert h.processed() == [f"{SN}_20261221-010203/video/main_2.mp4"]
+    assert stats.videos == 1
+    assert len(h.vlxs) == 3
+    assert all(v.closed for v in h.vlxs)
+
+
+def test_vlx_dead_on_two_videos_in_a_row_raises(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    h.add_video(name="main_3")
 
     def behavior() -> VlxResult:
         raise VlxDead("gone")
@@ -261,8 +282,50 @@ def test_vlx_dead_twice_raises(h: Harness) -> None:
     with pytest.raises(VlxDead):
         h.run()
     assert h.processed() == []
-    assert len(h.vlxs) == 2
     assert all(v.closed for v in h.vlxs)
+
+
+def test_unexpected_error_skips_only_that_video(h: Harness) -> None:
+    h.add_video(name="main_1")
+    h.add_video(name="main_2")
+    calls = {"n": 0}
+
+    def behavior() -> VlxResult:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("CUDA out of memory")
+        return h.same()
+    h.behavior = behavior
+    stats = h.run()
+    assert h.processed() == [f"{SN}_20261221-010203/video/main_2.mp4"]
+    assert stats.videos == 1
+
+
+def test_failed_video_leaves_no_images(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.add_video()
+    h.behavior = h.missing_digit
+
+    def broken(video: Path, interval: int):
+        yield 0, np.full((48, 64, 3), 90, np.uint8)
+        raise VideoError("第 60 帧解码失败")
+    monkeypatch.setattr("app.pipeline.iter_frames", broken)
+    h.run()
+    assert h.processed() == []
+    assert h.outbox_files() == []          # 半截视频的图不进待传目录
+
+
+def test_recorded_before_upload(h: Harness) -> None:
+    h.add_video()
+    seen: list = []
+
+    class Recording(FakeUploader):
+        def flush(self, outbox: Path) -> Tuple[int, int]:
+            seen.append(len(h.processed()))
+            return 0, 0
+    h.uploader = Recording(h.log)
+    h.run()
+    assert seen == [0, 1]                  # 先记账再上传，上传慢也不重做
 
 
 def test_upload_failure_does_not_stop(h: Harness) -> None:
