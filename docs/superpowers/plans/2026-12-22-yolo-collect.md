@@ -57,7 +57,7 @@ requests、configparser、pytest；VLX-Seek 子进程用 transformers 5.13
 app/__init__.py
 app/main.py          入口：用法说明、日志初始化、调度循环
 app/config.py        读 ini → Settings
-app/types.py         Box、VlxResult、MatchResult
+app/schema.py         Box、VlxResult、MatchResult
 app/discovery.py     会话目录筛选、视频列举
 app/state.py         已处理视频记录
 app/sampler.py       顺序解码抽帧
@@ -81,12 +81,12 @@ tests/
 ### Task 1: 配置与公共类型
 
 **Files:**
-- Create: `app/__init__.py`, `app/types.py`, `app/config.py`,
+- Create: `app/__init__.py`, `app/schema.py`, `app/config.py`,
   `config/config.example.ini`, `requirements.txt`, `.gitignore`
 - Test: `tests/test_config.py`
 
 **Interfaces:**
-- Produces（`app/types.py`）：
+- Produces（`app/schema.py`）：
   ```python
   @dataclass(frozen=True)
   class Box:
@@ -152,7 +152,7 @@ tests/
     在 `keywords` 里没有 → `ConfigError`。
   - `test_bad_interval`：`frame_interval = 0` → `ConfigError`。
 - [ ] **Step 2:** `pytest tests/test_config.py -v` → 全部 FAIL（模块不存在）
-- [ ] **Step 3:** 实现 `app/types.py`、`app/config.py`，写
+- [ ] **Step 3:** 实现 `app/schema.py`、`app/config.py`，写
   `config/config.example.ini`（默认关键词：
   `draft_scale=draft scale`，数字 `N=digit N`，`M=letter M`；
   `dock_sns = DOCK0000000001`）、`requirements.txt`

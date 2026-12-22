@@ -6,7 +6,7 @@ import numpy as np
 import ultralytics
 
 from app.config import ConfigError, PtModel
-from app.types import Box
+from app.schema import Box
 
 logger = logging.getLogger(__name__)
 

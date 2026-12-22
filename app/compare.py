@@ -1,7 +1,7 @@
 """比对两侧检测框：同类别内按 IoU 贪心一一匹配。"""
 from typing import Sequence, Tuple
 
-from app.types import Box, MatchResult
+from app.schema import Box, MatchResult
 
 Rect = Tuple[float, float, float, float]
 

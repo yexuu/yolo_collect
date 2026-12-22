@@ -2,7 +2,7 @@
 import numpy as np
 
 from app.render import GREEN, RED, render_compare
-from app.types import Box, MatchResult
+from app.schema import Box, MatchResult
 
 FRAME = np.full((720, 960, 3), 128, np.uint8)
 PT = [Box("draft_scale", (100, 100, 200, 500)), Box("8", (300, 300, 340, 360))]

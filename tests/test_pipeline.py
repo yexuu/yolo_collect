@@ -12,7 +12,7 @@ import pytest
 
 from app.pipeline import run_round
 from app.sampler import VideoError
-from app.types import Box, VlxResult
+from app.schema import Box, VlxResult
 from app.vlx_seek import VlxDead
 from helpers import gray_frames, make_settings, write_video
 

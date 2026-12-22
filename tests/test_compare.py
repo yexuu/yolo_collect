@@ -2,7 +2,7 @@
 import pytest
 
 from app.compare import iou, match_boxes
-from app.types import Box
+from app.schema import Box
 
 
 def test_iou_values() -> None:

@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from app.config import Settings
-from app.types import Box, VlxResult
+from app.schema import Box, VlxResult
 
 logger = logging.getLogger(__name__)
 

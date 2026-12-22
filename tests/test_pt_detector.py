@@ -8,7 +8,7 @@ import pytest
 
 from app.config import ConfigError, PtModel
 from app.pt_detector import PtDetector
-from app.types import Box
+from app.schema import Box
 
 FRAME = np.zeros((48, 64, 3), np.uint8)
 # 假模型的输出：按权重文件名决定

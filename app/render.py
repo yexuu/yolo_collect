@@ -4,7 +4,7 @@ from typing import Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from app.types import Box, MatchResult
+from app.schema import Box, MatchResult
 
 Color = Tuple[int, int, int]
 GREEN: Color = (0, 200, 0)      # 已匹配
