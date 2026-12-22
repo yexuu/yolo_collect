@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Optional, Set, Tuple
 from urllib.parse import quote
+from xml.etree import ElementTree
 
 import cv2
 import numpy as np
@@ -24,6 +25,10 @@ JPEG_QUALITY = 95
 # 201 新建；其余表示目录已存在（Cloudreve V3 实测会返回 405/409/301/302）
 _MKCOL_OK = (201, 405, 409, 301, 302)
 _PUT_OK = (200, 201, 204)
+_PROPFIND_BODY = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<D:propfind xmlns:D="DAV:"><D:prop><D:getcontentlength/>'
+    "</D:prop></D:propfind>")
 _STATUS_HINTS = {
     401: "用户名或密码错误（需使用 WebDAV 专用密码，而非登录密码）",
     403: "WebDAV 账号为只读，或所在用户组未开启 WebDAV",
@@ -96,9 +101,43 @@ class WebDavUploader:
         self._made_dirs: Set[str] = set()
 
     def _request(self, method: str, url: str, **kwargs) -> requests.Response:
-        """发一个带超时的请求。"""
+        """发一个带超时的请求，不跟随重定向。
+
+        跟随重定向时 PUT 会被改成 GET 并可能拿到 200（如登录页），
+        从而把没传上去的文件误判为成功。
+        """
         return self._session.request(
-            method, url, timeout=self._settings.dav_timeout, **kwargs)
+            method, url, timeout=self._settings.dav_timeout,
+            allow_redirects=False, **kwargs)
+
+    def _remote_size(self, url: str) -> Optional[int]:
+        """查询远程文件大小；查不到返回 None。
+
+        先用 HEAD；Cloudreve V3 会压缩 HEAD 响应使 Content-Length 失真，
+        所以声明 identity，仍被压缩或没有长度时改用 PROPFIND。
+
+        Raises:
+            requests.exceptions.RequestException: 网络异常。
+        """
+        head = self._request(
+            "HEAD", url, headers={"Accept-Encoding": "identity"})
+        length = head.headers.get("Content-Length")
+        if (head.status_code == 200 and length is not None
+                and not head.headers.get("Content-Encoding")):
+            return int(length)
+        resp = self._request(
+            "PROPFIND", url, data=_PROPFIND_BODY,
+            headers={"Depth": "0", "Content-Type": "application/xml",
+                     "Accept-Encoding": "identity"})
+        if resp.status_code != 207:
+            return None
+        try:
+            node = ElementTree.fromstring(resp.text).find(
+                ".//{DAV:}getcontentlength")
+        except ElementTree.ParseError:
+            return None
+        text = (node.text or "").strip() if node is not None else ""
+        return int(text) if text.isdigit() else None
 
     def _ensure_dirs(self, rel_dir: str) -> None:
         """逐级创建远程目录，已建过的不再请求。
@@ -124,7 +163,7 @@ class WebDavUploader:
         """上传一个文件并校验远程大小。
 
         Raises:
-            UploadError: 服务端拒绝或大小不一致。
+            UploadError: 服务端拒绝、大小不一致或无法确认大小。
             requests.exceptions.RequestException: 网络异常。
             OSError: 本地文件读取失败。
         """
@@ -137,19 +176,13 @@ class WebDavUploader:
             raise UploadError(
                 f"上传失败（状态码 {status}）"
                 f"{_STATUS_HINTS.get(status, '')}：{url}")
-        # Cloudreve V3 会压缩 HEAD 响应，必须声明 identity 才能拿到原始大小
-        head = self._request(
-            "HEAD", url, headers={"Accept-Encoding": "identity"})
-        if head.status_code != 200:
+        # 确认不了远程大小就当作失败，保留本地文件，宁可重传不可丢图
+        size = self._remote_size(url)
+        if size is None:
+            raise UploadError(f"上传后无法确认远程文件大小：{url}")
+        if size != len(data):
             raise UploadError(
-                f"上传后校验失败（状态码 {head.status_code}）：{url}")
-        if head.headers.get("Content-Encoding"):
-            logger.warning("服务端压缩了校验响应，跳过大小比对：%s", url)
-            return
-        length = head.headers.get("Content-Length")
-        if length is not None and int(length) != len(data):
-            raise UploadError(
-                f"远程大小 {length} 与本地 {len(data)} 不一致：{url}")
+                f"远程大小 {size} 与本地 {len(data)} 不一致：{url}")
 
     def _upload_with_retry(self, path: Path, rel: str) -> bool:
         """带重试地上传一个文件，返回是否成功；不向外抛异常。"""

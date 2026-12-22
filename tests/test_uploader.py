@@ -21,16 +21,26 @@ class FakeSession:
 
     def __init__(self, handler: Callable[..., Any]) -> None:
         self.calls: List[Tuple[str, str]] = []
+        self.kwargs: List[dict] = []
         self.auth = None
         self._handler = handler
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.calls.append((method, url))
+        self.kwargs.append(kwargs)
         return self._handler(method, url, kwargs)
 
 
-def _reply(status: int, **headers: str) -> SimpleNamespace:
-    return SimpleNamespace(status_code=status, headers=headers, text="")
+def _reply(status: int, text: str = "", **headers: str) -> SimpleNamespace:
+    return SimpleNamespace(status_code=status, headers=headers, text=text)
+
+
+def _propfind_xml(size: str) -> str:
+    """PROPFIND 应答；size 为空串时不含大小字段。"""
+    prop = f"<D:getcontentlength>{size}</D:getcontentlength>" if size else ""
+    return ('<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">'
+            "<D:response><D:propstat><D:prop>" + prop +
+            "</D:prop></D:propstat></D:response></D:multistatus>")
 
 
 def good_server() -> Callable[..., Any]:
@@ -169,3 +179,71 @@ def test_flush_missing_outbox(tmp_path: Path) -> None:
     uploader, session = _uploader(tmp_path, good_server())
     assert uploader.flush(tmp_path / "nope") == (0, 0)
     assert session.calls == []
+
+
+def test_requests_do_not_follow_redirects(tmp_path: Path,
+                                          outbox: Path) -> None:
+    uploader, session = _uploader(tmp_path, good_server())
+    uploader.flush(outbox)
+    assert session.kwargs
+    assert all(k.get("allow_redirects") is False for k in session.kwargs)
+
+
+def test_redirected_put_keeps_file(tmp_path: Path, outbox: Path) -> None:
+    def handler(method: str, url: str, kwargs: dict) -> SimpleNamespace:
+        return _reply(201 if method == "MKCOL" else 302)
+    uploader, _ = _uploader(tmp_path, handler)
+    assert uploader.flush(outbox) == (0, 2)
+    assert len(_files(outbox)) == 2
+
+
+def _unverifiable_head(propfind_size: Callable[[int], str]
+                       ) -> Callable[..., Any]:
+    """HEAD 被压缩、拿不到大小的假服务端；PROPFIND 的大小由参数决定。"""
+    sizes: Dict[str, int] = {}
+
+    def handler(method: str, url: str, kwargs: dict) -> SimpleNamespace:
+        if method == "PUT":
+            sizes[url] = len(kwargs["data"])
+            return _reply(201)
+        if method == "HEAD":
+            return _reply(200, **{"Content-Encoding": "gzip",
+                                  "Content-Length": "20"})
+        if method == "PROPFIND":
+            return _reply(207, _propfind_xml(propfind_size(sizes[url])))
+        return _reply(201)
+    return handler
+
+
+def test_compressed_head_verified_by_propfind(tmp_path: Path,
+                                              outbox: Path) -> None:
+    uploader, session = _uploader(tmp_path, _unverifiable_head(str))
+    assert uploader.flush(outbox) == (2, 0)
+    assert _files(outbox) == []
+    assert "PROPFIND" in [m for m, _ in session.calls]
+
+
+def test_propfind_size_mismatch_keeps_file(tmp_path: Path,
+                                           outbox: Path) -> None:
+    uploader, _ = _uploader(tmp_path, _unverifiable_head(lambda n: "1"))
+    assert uploader.flush(outbox) == (0, 2)
+    assert len(_files(outbox)) == 2
+
+
+def test_unverifiable_size_keeps_file(tmp_path: Path, outbox: Path) -> None:
+    uploader, _ = _uploader(tmp_path, _unverifiable_head(lambda n: ""))
+    assert uploader.flush(outbox) == (0, 2)
+    assert len(_files(outbox)) == 2
+
+
+def test_head_without_length_keeps_file(tmp_path: Path,
+                                        outbox: Path) -> None:
+    def handler(method: str, url: str, kwargs: dict) -> SimpleNamespace:
+        if method == "HEAD":
+            return _reply(200)
+        if method == "PROPFIND":
+            return _reply(404)
+        return _reply(201)
+    uploader, _ = _uploader(tmp_path, handler)
+    assert uploader.flush(outbox) == (0, 2)
+    assert len(_files(outbox)) == 2
