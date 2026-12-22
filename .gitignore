@@ -1,0 +1,8 @@
+config/config.ini
+data/
+dist/
+test/
+__pycache__/
+.pytest_cache/
+.superpowers/
+log/

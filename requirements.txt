@@ -1,0 +1,6 @@
+# 主进程依赖；torch / torchvision 由基础环境提供（见 docker/Dockerfile）
+ultralytics==8.4.150
+opencv-python-headless
+numpy
+requests
+pytest
