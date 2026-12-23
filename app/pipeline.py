@@ -59,47 +59,49 @@ Counts = Tuple[int, int, int, int]
 def _save_levels(video: Video, settings: Settings, index: int,
                  frame: np.ndarray, pt_boxes: List[Box],
                  result: VlxResult, dedupers: Dict[str, Deduper],
-                 outbox: Path) -> Tuple[bool, bool]:
-    """每个 pt 模型是一个类型，各自比对，不一致的存进各自的类型目录。
+                 outbox: Path) -> Tuple[bool, bool, bool]:
+    """每个 pt 模型是一个类型，各自比对；只保存 pt 漏检的帧。
 
     类型名即配置段 [pt:<名称>] 的名称，该类型只看这个 pt 的 classes
-    映射到的统一类别。VLX-Seek 截断或报错的帧无法归类，所有类型都算
-    不一致。每个类型目录里的对比图只画该类型的框；去重按类型分别进行。
+    映射到的统一类别。只有 VLX-Seek 识别出来、pt 侧没有匹配框的才
+    保存；pt 有而 VLX-Seek 没有的不保存，截断/报错的帧也按同一规则。
+    每个类型目录里的对比图只画该类型的框；去重按类型分别进行。
 
     Returns:
-        (该帧是否不一致, 是否至少存了一组图)。
+        (该帧是否不一致, 是否有类型该保存, 是否至少存了一组图)。
 
     Raises:
         OSError: 图片写入失败。
     """
-    mismatch = saved = False
+    mismatch = wanted = saved = False
     for model in settings.pt_models:
         level = model.name
         labels = set(model.classes.values())
         pt = [b for b in pt_boxes if b.label in labels]
         vlx = [b for b in result.boxes if b.label in labels]
         match = match_boxes(pt, vlx, settings.iou_threshold)
-        if match.consistent and result.flag is None:
+        mismatch = mismatch or not match.consistent
+        if all(match.vlx_matched):
             continue
-        mismatch = True
+        wanted = True
         if not dedupers[level].should_upload(video.name, frame):
             continue
         compare = render_compare(frame, pt, vlx, match, result.flag)
         save_pair(outbox, video.date, level, f"{video.name}_f{index}",
                   frame, compare)
         saved = True
-    return mismatch, saved
+    return mismatch or result.flag is not None, wanted, saved
 
 
 def _process_video(video: Video, settings: Settings, pt: PtDetector,
                    vlx: VlxSeek, outbox: Path) -> Counts:
-    """处理一个视频，把放行的不一致帧写入 outbox 指定的目录。
+    """处理一个视频，把放行的 pt 漏检帧写入 outbox 指定的目录。
 
     两侧识别用的是同一个帧对象，中间不落盘、不重新编码。
 
     Returns:
-        (抽样帧数, 不一致帧数, 其中截断/报错帧数, 去重后一组图都没存
-        的不一致帧数)。
+        (抽样帧数, 不一致帧数, 其中截断/报错帧数, 该保存但被去重
+        拦下、一组图都没存的帧数)。
 
     Raises:
         VideoError: 视频打不开、解码失败或一帧都没有。
@@ -113,14 +115,12 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
         frames += 1
         pt_boxes = pt.predict(frame)
         result = vlx.predict(frame, settings.vlx_keywords)
-        mismatch, saved = _save_levels(
+        mismatch, wanted, saved = _save_levels(
             video, settings, index, frame, pt_boxes, result, dedupers,
             outbox)
-        if not mismatch:
-            continue
-        mismatches += 1
+        mismatches += mismatch
         flagged += result.flag is not None
-        deduped += not saved
+        deduped += wanted and not saved
     if frames == 0:
         raise VideoError(f"视频里没有可解码的帧：{video.path}")
     return frames, mismatches, flagged, deduped

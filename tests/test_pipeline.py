@@ -20,6 +20,9 @@ from helpers import gray_frames, make_settings, write_video
 SN = "DOCK1"
 GAUGE = Box("draft_scale", (5, 5, 30, 40))
 DIGIT = Box("8", (10, 10, 20, 20))
+# 只有 VLX-Seek 识别出来的框（pt 侧没有）
+EXTRA_GAUGE = Box("draft_scale", (40, 5, 60, 40))
+EXTRA_DIGIT = Box("3", (30, 30, 40, 40))
 
 
 class FakePt:
@@ -80,6 +83,10 @@ class Harness:
     def missing_digit() -> VlxResult:
         return VlxResult([GAUGE], None)
 
+    @staticmethod
+    def extra_digit() -> VlxResult:
+        return VlxResult([GAUGE, DIGIT, EXTRA_DIGIT], None)
+
     def add_video(self, day: str = "20261221", name: str = "main_1",
                   frames: Optional[list] = None) -> Path:
         path = (self.settings.video_root / f"{SN}_{day}-010203" / "video"
@@ -130,7 +137,7 @@ def test_consistent_video_saves_nothing(h: Harness) -> None:
 
 def test_mismatch_saved(h: Harness) -> None:
     h.add_video()
-    h.behavior = h.missing_digit
+    h.behavior = h.extra_digit
     h.run()
     assert h.outbox_files() == ["20261221/digits/compare/main_1_f0.jpg",
                                 "20261221/digits/origin/main_1_f0.jpg"]
@@ -143,7 +150,7 @@ def test_mismatch_saved(h: Harness) -> None:
 
 def test_gauge_mismatch_saved_under_draft_scale(h: Harness) -> None:
     h.add_video()
-    h.behavior = lambda: VlxResult([DIGIT], None)
+    h.behavior = lambda: VlxResult([GAUGE, DIGIT, EXTRA_GAUGE], None)
     h.run()
     assert h.outbox_files() == [
         "20261221/draft_scale/compare/main_1_f0.jpg",
@@ -152,7 +159,8 @@ def test_gauge_mismatch_saved_under_draft_scale(h: Harness) -> None:
 
 def test_both_levels_mismatch_saved_in_both_dirs(h: Harness) -> None:
     h.add_video()
-    h.behavior = lambda: VlxResult([], None)
+    h.behavior = lambda: VlxResult(
+        [GAUGE, DIGIT, EXTRA_GAUGE, EXTRA_DIGIT], None)
     stats = h.run()
     box = h.settings.data_dir / "outbox" / "20261221"
     assert h.outbox_files() == [
@@ -173,9 +181,9 @@ def test_type_dir_follows_pt_section_name(h: Harness) -> None:
         h.settings,
         pt_models=(dataclasses.replace(gauge, name="gauge"), digits, ship))
     h.add_video()
-    # VLX 多出一条船、少一个水尺；数字一致
+    # VLX 多出一条船和一个水尺；数字一致
     h.behavior = lambda: VlxResult(
-        [DIGIT, Box("ship", (1, 1, 40, 30))], None)
+        [GAUGE, DIGIT, EXTRA_GAUGE, Box("ship", (1, 1, 40, 30))], None)
     h.run()
     assert h.outbox_files() == [
         f"20261221/{level}/{kind}/main_1_f0.jpg"
@@ -192,23 +200,36 @@ def test_same_frame_object(h: Harness) -> None:
     assert pt_ids == vlx_ids
 
 
-def test_flagged_frame_saved(h: Harness) -> None:
+def test_pt_only_box_not_saved(h: Harness) -> None:
+    """pt 识别出来而 VLX-Seek 没识别出来的，不保存。"""
+    h.add_video()
+    h.behavior = h.missing_digit
+    stats = h.run()
+    assert h.outbox_files() == []
+    assert (stats.mismatches, stats.deduped) == (3, 0)
+
+
+def test_flagged_frame_follows_same_rule(h: Harness) -> None:
+    """截断/报错的帧不再特殊对待：没有 VLX 独有的框就不保存。"""
     h.add_video()
     h.behavior = lambda: VlxResult([GAUGE, DIGIT], "truncated")
     stats = h.run()
-    # 截断/报错的帧无法归类，两个类型目录各存一份
-    assert h.outbox_files() == [
-        f"20261221/{level}/{kind}/main_1_f0.jpg"
-        for level in ("digits", "draft_scale")
-        for kind in ("compare", "origin")]
-    assert stats.deduped == 2
-    assert stats.flagged == 3
-    assert stats.mismatches == 3
+    assert h.outbox_files() == []
+    assert (stats.flagged, stats.mismatches, stats.deduped) == (3, 3, 0)
+
+
+def test_flagged_frame_with_vlx_only_box_saved(h: Harness) -> None:
+    h.add_video()
+    h.behavior = lambda: VlxResult(
+        [GAUGE, DIGIT, EXTRA_DIGIT], "truncated")
+    h.run()
+    assert h.outbox_files() == ["20261221/digits/compare/main_1_f0.jpg",
+                                "20261221/digits/origin/main_1_f0.jpg"]
 
 
 def test_dedup_applies_only_to_upload(h: Harness) -> None:
     h.add_video(frames=[np.full((48, 64, 3), 90, np.uint8)] * 150)
-    h.behavior = h.missing_digit
+    h.behavior = h.extra_digit
     stats = h.run()
     assert stats.mismatches == 3
     assert stats.deduped == 2
@@ -352,7 +373,7 @@ def test_unexpected_error_skips_only_that_video(h: Harness) -> None:
 def test_failed_video_leaves_no_images(
         h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     h.add_video()
-    h.behavior = h.missing_digit
+    h.behavior = h.extra_digit
 
     def broken(video: Path, interval: int):
         yield 0, np.full((48, 64, 3), 90, np.uint8)
@@ -378,7 +399,7 @@ def test_recorded_before_upload(h: Harness) -> None:
 
 def test_upload_failure_does_not_stop(h: Harness) -> None:
     h.add_video()
-    h.behavior = h.missing_digit
+    h.behavior = h.extra_digit
     h.uploader = FakeUploader(h.log, (0, 2))
     stats = h.run()
     assert len(h.outbox_files()) == 2
