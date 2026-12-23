@@ -1,12 +1,14 @@
 """读取 ini 配置并校验，产出不可变的 Settings。"""
 import configparser
 import datetime
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple, TypeVar
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 T = TypeVar("T", int, float)
 PT_PREFIX = "pt:"
+_TYPE_NAME = re.compile(r"[\w-]+")
 
 
 class ConfigError(Exception):
@@ -152,7 +154,28 @@ def _load_pt_models(cp: configparser.ConfigParser) -> Tuple[PtModel, ...]:
             classes=classes))
     if not models:
         raise ConfigError("至少需要一个 [pt:<名称>] 配置段")
+    _check_pt_types(models)
     return tuple(models)
+
+
+def _check_pt_types(models: List[PtModel]) -> None:
+    """pt 段名同时是上传时的类型目录名，统一类别只能属于一个类型。
+
+    Raises:
+        ConfigError: 段名不能当目录名，或同一统一类别出现在两个段里。
+    """
+    owner: Dict[str, str] = {}
+    for model in models:
+        if not _TYPE_NAME.fullmatch(model.name):
+            raise ConfigError(
+                f"[pt:{model.name}] 的名称会用作上传目录名，只能包含"
+                "字母、数字、汉字、下划线和连字符")
+        for label in set(model.classes.values()):
+            if label in owner:
+                raise ConfigError(
+                    f"统一类别 {label!r} 同时出现在 [pt:{owner[label]}] "
+                    f"和 [pt:{model.name}]，一个类别只能属于一个类型")
+            owner[label] = model.name
 
 
 def _load_keywords(cp: configparser.ConfigParser,

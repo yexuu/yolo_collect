@@ -83,3 +83,23 @@ def test_bad_interval(tmp_path: Path) -> None:
 def test_missing_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         load_settings(tmp_path / "nope.ini")
+
+
+def test_pt_section_names_are_type_dirs() -> None:
+    names = [m.name for m in load_settings(EXAMPLE).pt_models]
+    assert names == ["draft_scale", "digits"]
+
+
+def test_same_label_in_two_pt_sections_rejected(tmp_path: Path) -> None:
+    path = _variant(tmp_path, "classes = draft_scale=draft_scale",
+                    "classes = draft_scale=draft_scale, eight=8")
+    with pytest.raises(ConfigError, match="8"):
+        load_settings(path)
+
+
+@pytest.mark.parametrize("name", ["a/b", "..", "a b"])
+def test_pt_name_unusable_as_dir_rejected(tmp_path: Path,
+                                          name: str) -> None:
+    path = _variant(tmp_path, "[pt:digits]", f"[pt:{name}]")
+    with pytest.raises(ConfigError, match="pt:"):
+        load_settings(path)

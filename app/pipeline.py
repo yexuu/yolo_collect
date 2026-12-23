@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from app.compare import LEVELS, level_of, match_boxes
+from app.compare import match_boxes
 from app.config import Settings
 from app.dedup import Deduper
 from app.discovery import Video, find_videos
@@ -60,10 +60,11 @@ def _save_levels(video: Video, settings: Settings, index: int,
                  frame: np.ndarray, pt_boxes: List[Box],
                  result: VlxResult, dedupers: Dict[str, Deduper],
                  outbox: Path) -> Tuple[bool, bool]:
-    """水尺、数字两类各自比对，不一致的存进各自的类型目录。
+    """每个 pt 模型是一个类型，各自比对，不一致的存进各自的类型目录。
 
-    VLX-Seek 截断或报错的帧无法归类，两类都算不一致。每个类型目录里
-    的对比图只画该类型的框；去重按类型分别进行。
+    类型名即配置段 [pt:<名称>] 的名称，该类型只看这个 pt 的 classes
+    映射到的统一类别。VLX-Seek 截断或报错的帧无法归类，所有类型都算
+    不一致。每个类型目录里的对比图只画该类型的框；去重按类型分别进行。
 
     Returns:
         (该帧是否不一致, 是否至少存了一组图)。
@@ -72,9 +73,11 @@ def _save_levels(video: Video, settings: Settings, index: int,
         OSError: 图片写入失败。
     """
     mismatch = saved = False
-    for level in LEVELS:
-        pt = [b for b in pt_boxes if level_of(b.label) == level]
-        vlx = [b for b in result.boxes if level_of(b.label) == level]
+    for model in settings.pt_models:
+        level = model.name
+        labels = set(model.classes.values())
+        pt = [b for b in pt_boxes if b.label in labels]
+        vlx = [b for b in result.boxes if b.label in labels]
         match = match_boxes(pt, vlx, settings.iou_threshold)
         if match.consistent and result.flag is None:
             continue
@@ -103,8 +106,8 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
         VlxDead: VLX-Seek 子进程不可用。
         OSError: 图片写入失败。
     """
-    dedupers = {level: Deduper(settings.hamming_threshold)
-                for level in LEVELS}
+    dedupers = {model.name: Deduper(settings.hamming_threshold)
+                for model in settings.pt_models}
     frames = mismatches = flagged = deduped = 0
     for index, frame in iter_frames(video.path, settings.frame_interval):
         frames += 1

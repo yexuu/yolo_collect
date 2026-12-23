@@ -4,14 +4,6 @@ from typing import Sequence, Tuple
 from app.schema import Box, MatchResult
 
 Rect = Tuple[float, float, float, float]
-GAUGE_LABEL = "draft_scale"
-# 两级比对各自的类型名，也是上传时的类型子目录名
-LEVELS = ("draft_scale", "digits")
-
-
-def level_of(label: str) -> str:
-    """类别所属的比对类型：水尺为 draft_scale，其余（0-9、M）为 digits。"""
-    return LEVELS[0] if label == GAUGE_LABEL else LEVELS[1]
 
 
 def iou(a: Rect, b: Rect) -> float:

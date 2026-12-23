@@ -47,7 +47,7 @@ def save_pair(outbox: Path, date: datetime.date, level: str, stem: str,
     Args:
         outbox: 待传目录。
         date: 视频录制日期，决定 YYYYMMDD 子目录。
-        level: 不一致的类型（draft_scale / digits），决定类型子目录。
+        level: 不一致的类型（pt 配置段名），决定类型子目录。
         stem: 文件名（不含扩展名），形如 <视频名>_f<帧号>。
         origin: 原图（BGR）。
         compare: 对比图（BGR）。

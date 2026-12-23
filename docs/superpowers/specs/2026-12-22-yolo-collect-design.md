@@ -87,9 +87,10 @@
 
 - 原图：`<根目录>/YYYYMMDD/<类型>/origin/<视频名>_f<帧号>.jpg`
 - 对比图：`<根目录>/YYYYMMDD/<类型>/compare/<视频名>_f<帧号>.jpg`
-- `<类型>` 为 `draft_scale`（水尺不一致）或 `digits`（数字不一致）。
-  两类都不一致的帧在两个目录各存一份；VLX-Seek 截断或报错的帧无法
-  归类，同样两个目录各存一份。各目录的对比图只画该类型的框，去重
+- `<类型>` 取自配置段 `[pt:<名称>]` 的名称（默认 `draft_scale`、
+  `digits`），每个 pt 是一个类型，只比对它的 `classes` 映射到的统一
+  类别；一个统一类别只能属于一个 pt 段。多类都不一致的帧在各类型
+  目录各存一份；VLX-Seek 截断或报错的帧无法归类，同样各存一份。各目录的对比图只画该类型的框，去重
   按类型分别进行。
 - `YYYYMMDD` 取视频录制日期，即会话目录名里的日期。
 - `<视频名>` 为 mp4 文件名去扩展名，如 `main_1796758439717`。
@@ -181,7 +182,7 @@ max_round_hours = 8
 [compare]
 iou_threshold = 0.5
 
-[pt:ship]
+[pt:draft_scale]
 path = /models/pt/skyx-ship2.0.3.pt
 conf = 0.25
 ; pt 类别名 = 统一类别名

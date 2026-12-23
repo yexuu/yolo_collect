@@ -1,4 +1,5 @@
 """单轮编排测试：两侧检测器与上传器都用假的，视频为合成小视频。"""
+import dataclasses
 import datetime
 import json
 import os
@@ -163,6 +164,23 @@ def test_both_levels_mismatch_saved_in_both_dirs(h: Harness) -> None:
     gauge = cv2.imread(str(box / "draft_scale/compare/main_1_f0.jpg"))
     digits = cv2.imread(str(box / "digits/compare/main_1_f0.jpg"))
     assert not np.array_equal(gauge, digits)
+
+
+def test_type_dir_follows_pt_section_name(h: Harness) -> None:
+    gauge, digits = h.settings.pt_models
+    ship = dataclasses.replace(gauge, name="ship", classes={"boat": "ship"})
+    h.settings = dataclasses.replace(
+        h.settings,
+        pt_models=(dataclasses.replace(gauge, name="gauge"), digits, ship))
+    h.add_video()
+    # VLX 多出一条船、少一个水尺；数字一致
+    h.behavior = lambda: VlxResult(
+        [DIGIT, Box("ship", (1, 1, 40, 30))], None)
+    h.run()
+    assert h.outbox_files() == [
+        f"20261221/{level}/{kind}/main_1_f0.jpg"
+        for level in ("gauge", "ship")
+        for kind in ("compare", "origin")]
 
 
 def test_same_frame_object(h: Harness) -> None:
