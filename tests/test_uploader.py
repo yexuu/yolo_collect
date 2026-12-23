@@ -66,7 +66,7 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 def outbox(tmp_path: Path) -> Path:
     """待传目录里放一对图（origin + compare）。"""
     box = tmp_path / "outbox"
-    save_pair(box, DAY, "main_1_f60",
+    save_pair(box, DAY, "digits", "main_1_f60",
               np.zeros((48, 64, 3), np.uint8),
               np.zeros((48, 128, 3), np.uint8))
     return box
@@ -84,10 +84,11 @@ def _uploader(tmp_path: Path, handler: Callable[..., Any],
 
 
 def test_save_pair_layout(outbox: Path) -> None:
-    assert _files(outbox) == ["20261221/compare/main_1_f60.jpg",
-                              "20261221/origin/main_1_f60.jpg"]
-    origin = cv2.imread(str(outbox / "20261221/origin/main_1_f60.jpg"))
-    compare = cv2.imread(str(outbox / "20261221/compare/main_1_f60.jpg"))
+    day = "20261221/digits"
+    assert _files(outbox) == [f"{day}/compare/main_1_f60.jpg",
+                              f"{day}/origin/main_1_f60.jpg"]
+    origin = cv2.imread(str(outbox / day / "origin/main_1_f60.jpg"))
+    compare = cv2.imread(str(outbox / day / "compare/main_1_f60.jpg"))
     assert origin.shape == (48, 64, 3)
     assert compare.shape == (48, 128, 3)
 
@@ -108,10 +109,11 @@ def test_flush_success_deletes_local(tmp_path: Path, outbox: Path) -> None:
     methods = [m for m, _ in session.calls]
     assert methods.index("MKCOL") < methods.index("PUT") < methods.index(
         "HEAD")
-    assert ("PUT", f"{BASE}/yolo_collect/20261221/origin/main_1_f60.jpg"
+    assert ("PUT",
+            f"{BASE}/yolo_collect/20261221/digits/origin/main_1_f60.jpg"
             ) in session.calls
-    # 三级目录各建一次，origin 与 compare 共用前两级
-    assert methods.count("MKCOL") == 4
+    # 四级目录各建一次，origin 与 compare 共用前三级
+    assert methods.count("MKCOL") == 5
 
 
 def test_flush_size_mismatch_keeps_file(tmp_path: Path,
@@ -252,7 +254,7 @@ def test_head_without_length_keeps_file(tmp_path: Path,
 def test_flush_gives_up_when_server_is_down(tmp_path: Path,
                                             outbox: Path) -> None:
     for n in range(4):
-        save_pair(outbox, DAY, f"main_2_f{n}",
+        save_pair(outbox, DAY, "digits", f"main_2_f{n}",
                   np.zeros((48, 64, 3), np.uint8),
                   np.zeros((48, 128, 3), np.uint8))
     calls = {"n": 0}

@@ -131,13 +131,38 @@ def test_mismatch_saved(h: Harness) -> None:
     h.add_video()
     h.behavior = h.missing_digit
     h.run()
-    assert h.outbox_files() == ["20261221/compare/main_1_f0.jpg",
-                                "20261221/origin/main_1_f0.jpg"]
-    box = h.settings.data_dir / "outbox" / "20261221"
+    assert h.outbox_files() == ["20261221/digits/compare/main_1_f0.jpg",
+                                "20261221/digits/origin/main_1_f0.jpg"]
+    box = h.settings.data_dir / "outbox" / "20261221" / "digits"
     origin = cv2.imread(str(box / "origin" / "main_1_f0.jpg"))
     compare = cv2.imread(str(box / "compare" / "main_1_f0.jpg"))
     assert compare.shape[1] == 2 * origin.shape[1]
     assert compare.shape[0] == origin.shape[0]
+
+
+def test_gauge_mismatch_saved_under_draft_scale(h: Harness) -> None:
+    h.add_video()
+    h.behavior = lambda: VlxResult([DIGIT], None)
+    h.run()
+    assert h.outbox_files() == [
+        "20261221/draft_scale/compare/main_1_f0.jpg",
+        "20261221/draft_scale/origin/main_1_f0.jpg"]
+
+
+def test_both_levels_mismatch_saved_in_both_dirs(h: Harness) -> None:
+    h.add_video()
+    h.behavior = lambda: VlxResult([], None)
+    stats = h.run()
+    box = h.settings.data_dir / "outbox" / "20261221"
+    assert h.outbox_files() == [
+        f"20261221/{level}/{kind}/main_1_f0.jpg"
+        for level in ("digits", "draft_scale")
+        for kind in ("compare", "origin")]
+    assert stats.mismatches == 3           # 按帧计数，不按目录翻倍
+    # 各目录的对比图只画本类型的框，所以两张不同
+    gauge = cv2.imread(str(box / "draft_scale/compare/main_1_f0.jpg"))
+    digits = cv2.imread(str(box / "digits/compare/main_1_f0.jpg"))
+    assert not np.array_equal(gauge, digits)
 
 
 def test_same_frame_object(h: Harness) -> None:
@@ -153,7 +178,12 @@ def test_flagged_frame_saved(h: Harness) -> None:
     h.add_video()
     h.behavior = lambda: VlxResult([GAUGE, DIGIT], "truncated")
     stats = h.run()
-    assert len(h.outbox_files()) == 2
+    # 截断/报错的帧无法归类，两个类型目录各存一份
+    assert h.outbox_files() == [
+        f"20261221/{level}/{kind}/main_1_f0.jpg"
+        for level in ("digits", "draft_scale")
+        for kind in ("compare", "origin")]
+    assert stats.deduped == 2
     assert stats.flagged == 3
     assert stats.mismatches == 3
 

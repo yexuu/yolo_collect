@@ -6,17 +6,19 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
+import numpy as np
 
-from app.compare import match_boxes
+from app.compare import LEVELS, level_of, match_boxes
 from app.config import Settings
 from app.dedup import Deduper
 from app.discovery import Video, find_videos
 from app.pt_detector import PtDetector
 from app.render import render_compare
 from app.sampler import VideoError, iter_frames
+from app.schema import Box, VlxResult
 from app.state import ProcessedStore
 from app.uploader import WebDavUploader, save_pair
 from app.vlx_seek import VlxDead, VlxSeek
@@ -54,6 +56,38 @@ class RoundStats:
 Counts = Tuple[int, int, int, int]
 
 
+def _save_levels(video: Video, settings: Settings, index: int,
+                 frame: np.ndarray, pt_boxes: List[Box],
+                 result: VlxResult, dedupers: Dict[str, Deduper],
+                 outbox: Path) -> Tuple[bool, bool]:
+    """水尺、数字两类各自比对，不一致的存进各自的类型目录。
+
+    VLX-Seek 截断或报错的帧无法归类，两类都算不一致。每个类型目录里
+    的对比图只画该类型的框；去重按类型分别进行。
+
+    Returns:
+        (该帧是否不一致, 是否至少存了一组图)。
+
+    Raises:
+        OSError: 图片写入失败。
+    """
+    mismatch = saved = False
+    for level in LEVELS:
+        pt = [b for b in pt_boxes if level_of(b.label) == level]
+        vlx = [b for b in result.boxes if level_of(b.label) == level]
+        match = match_boxes(pt, vlx, settings.iou_threshold)
+        if match.consistent and result.flag is None:
+            continue
+        mismatch = True
+        if not dedupers[level].should_upload(video.name, frame):
+            continue
+        compare = render_compare(frame, pt, vlx, match, result.flag)
+        save_pair(outbox, video.date, level, f"{video.name}_f{index}",
+                  frame, compare)
+        saved = True
+    return mismatch, saved
+
+
 def _process_video(video: Video, settings: Settings, pt: PtDetector,
                    vlx: VlxSeek, outbox: Path) -> Counts:
     """处理一个视频，把放行的不一致帧写入 outbox 指定的目录。
@@ -61,31 +95,29 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
     两侧识别用的是同一个帧对象，中间不落盘、不重新编码。
 
     Returns:
-        (抽样帧数, 不一致帧数, 其中截断/报错帧数, 去重拦下的帧数)。
+        (抽样帧数, 不一致帧数, 其中截断/报错帧数, 去重后一组图都没存
+        的不一致帧数)。
 
     Raises:
         VideoError: 视频打不开、解码失败或一帧都没有。
         VlxDead: VLX-Seek 子进程不可用。
         OSError: 图片写入失败。
     """
-    deduper = Deduper(settings.hamming_threshold)
+    dedupers = {level: Deduper(settings.hamming_threshold)
+                for level in LEVELS}
     frames = mismatches = flagged = deduped = 0
     for index, frame in iter_frames(video.path, settings.frame_interval):
         frames += 1
         pt_boxes = pt.predict(frame)
         result = vlx.predict(frame, settings.vlx_keywords)
-        match = match_boxes(pt_boxes, result.boxes, settings.iou_threshold)
-        if match.consistent and result.flag is None:
+        mismatch, saved = _save_levels(
+            video, settings, index, frame, pt_boxes, result, dedupers,
+            outbox)
+        if not mismatch:
             continue
         mismatches += 1
         flagged += result.flag is not None
-        if not deduper.should_upload(video.name, frame):
-            deduped += 1
-            continue
-        compare = render_compare(
-            frame, pt_boxes, result.boxes, match, result.flag)
-        save_pair(outbox, video.date, f"{video.name}_f{index}", frame,
-                  compare)
+        deduped += not saved
     if frames == 0:
         raise VideoError(f"视频里没有可解码的帧：{video.path}")
     return frames, mismatches, flagged, deduped

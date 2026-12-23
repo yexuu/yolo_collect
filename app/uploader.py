@@ -40,13 +40,14 @@ class UploadError(Exception):
     """服务端拒绝了请求，或上传后校验不通过。"""
 
 
-def save_pair(outbox: Path, date: datetime.date, stem: str,
+def save_pair(outbox: Path, date: datetime.date, level: str, stem: str,
               origin: np.ndarray, compare: np.ndarray) -> None:
     """把原图和对比图写入待传目录。
 
     Args:
         outbox: 待传目录。
         date: 视频录制日期，决定 YYYYMMDD 子目录。
+        level: 不一致的类型（draft_scale / digits），决定类型子目录。
         stem: 文件名（不含扩展名），形如 <视频名>_f<帧号>。
         origin: 原图（BGR）。
         compare: 对比图（BGR）。
@@ -56,7 +57,7 @@ def save_pair(outbox: Path, date: datetime.date, stem: str,
     """
     day = date.strftime("%Y%m%d")
     for kind, image in (("origin", origin), ("compare", compare)):
-        path = outbox / day / kind / f"{stem}.jpg"
+        path = outbox / day / level / kind / f"{stem}.jpg"
         path.parent.mkdir(parents=True, exist_ok=True)
         ok, buffer = cv2.imencode(
             ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
