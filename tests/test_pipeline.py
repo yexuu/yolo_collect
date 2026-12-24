@@ -15,7 +15,7 @@ from app.pipeline import run_round
 from app.sampler import VideoError
 from app.schema import Box, VlxResult
 from app.vlx_seek import VlxDead
-from helpers import gray_frames, make_settings, write_video
+from helpers import gray_frames, make_settings, step_frames, write_video
 
 SN = "DOCK1"
 GAUGE = Box("draft_scale", (5, 5, 30, 40))
@@ -167,7 +167,8 @@ def test_both_levels_mismatch_saved_in_both_dirs(h: Harness) -> None:
         f"20261221/{level}/{kind}/main_1_f0.jpg"
         for level in ("digits", "draft_scale")
         for kind in ("compare", "origin")]
-    assert stats.mismatches == 3           # 按帧计数，不按目录翻倍
+    # 按帧计数，不按目录翻倍；后两帧画面重复，未送检测
+    assert (stats.mismatches, stats.skipped) == (1, 2)
     # 各目录的对比图只画本类型的框，所以两张不同
     gauge = cv2.imread(str(box / "draft_scale/compare/main_1_f0.jpg"))
     digits = cv2.imread(str(box / "digits/compare/main_1_f0.jpg"))
@@ -192,7 +193,7 @@ def test_type_dir_follows_pt_section_name(h: Harness) -> None:
 
 
 def test_same_frame_object(h: Harness) -> None:
-    h.add_video()
+    h.add_video(frames=step_frames(150))
     h.run()
     pt_ids = [i for kind, i in h.log if kind == "pt"]
     vlx_ids = [i for kind, i in h.log if kind == "vlx"]
@@ -202,7 +203,7 @@ def test_same_frame_object(h: Harness) -> None:
 
 def test_pt_only_box_not_saved(h: Harness) -> None:
     """pt 识别出来而 VLX-Seek 没识别出来的，不保存。"""
-    h.add_video()
+    h.add_video(frames=step_frames(150))
     h.behavior = h.missing_digit
     stats = h.run()
     assert h.outbox_files() == []
@@ -211,7 +212,7 @@ def test_pt_only_box_not_saved(h: Harness) -> None:
 
 def test_flagged_frame_follows_same_rule(h: Harness) -> None:
     """截断/报错的帧不再特殊对待：没有 VLX 独有的框就不保存。"""
-    h.add_video()
+    h.add_video(frames=step_frames(150))
     h.behavior = lambda: VlxResult([GAUGE, DIGIT], "truncated")
     stats = h.run()
     assert h.outbox_files() == []
@@ -227,13 +228,36 @@ def test_flagged_frame_with_vlx_only_box_saved(h: Harness) -> None:
                                 "20261221/digits/origin/main_1_f0.jpg"]
 
 
-def test_dedup_applies_only_to_upload(h: Harness) -> None:
+def test_similar_frames_skip_detection(h: Harness) -> None:
+    """画面与上一个已检测帧几乎相同的抽样帧不送检测。"""
     h.add_video(frames=[np.full((48, 64, 3), 90, np.uint8)] * 150)
     h.behavior = h.extra_digit
     stats = h.run()
-    assert stats.mismatches == 3
-    assert stats.deduped == 2
+    assert len([1 for kind, _ in h.log if kind == "pt"]) == 1
+    assert len([1 for kind, _ in h.log if kind == "vlx"]) == 1
+    assert (stats.frames, stats.skipped) == (3, 2)
+    assert (stats.mismatches, stats.deduped) == (1, 0)
     assert len(h.outbox_files()) == 2      # 一对图
+
+
+def test_different_frames_all_detected(h: Harness) -> None:
+    h.add_video(frames=step_frames(150))
+    h.behavior = h.extra_digit
+    stats = h.run()
+    assert len([1 for kind, _ in h.log if kind == "pt"]) == 3
+    assert (stats.frames, stats.skipped, stats.mismatches) == (3, 0, 3)
+    assert len(h.outbox_files()) == 6
+
+
+def test_upload_dedup_compares_with_last_saved(h: Harness) -> None:
+    """场景 A（保存）→ B（一致）→ 回到 A：第三帧会检测，但不重复保存。"""
+    scene_a, scene_b = step_frames(1)[0], step_frames(61)[60]
+    h.add_video(frames=[scene_a] * 60 + [scene_b] * 60 + [scene_a] * 30)
+    results = iter([h.extra_digit(), h.same(), h.extra_digit()])
+    h.behavior = lambda: next(results)
+    stats = h.run()
+    assert (stats.skipped, stats.mismatches, stats.deduped) == (0, 2, 1)
+    assert len(h.outbox_files()) == 2
 
 
 def test_processed_video_skipped(h: Harness) -> None:
@@ -285,8 +309,8 @@ def test_pause_after_budget(h: Harness) -> None:
 
 
 def test_resume_after_pause(h: Harness) -> None:
-    h.add_video(name="main_1")
-    h.add_video(name="main_2")
+    h.add_video(name="main_1", frames=step_frames(150))
+    h.add_video(name="main_2", frames=step_frames(150))
     h.run(max_hours=8, clock=_clock_jumping_after_first_video(h))
     h.log.clear()
     stats = h.run(max_hours=8)

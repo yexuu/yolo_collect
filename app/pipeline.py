@@ -33,6 +33,7 @@ class RoundStats:
     Attributes:
         videos: 处理完的视频数。
         frames: 抽样帧数。
+        skipped: 其中画面与上一个已检测帧几乎相同、未送检测的帧数。
         mismatches: 不一致帧数（含 VLX 截断/报错的帧）。
         flagged: 其中 VLX 截断或报错的帧数。
         deduped: 因与上一张相似而未上传的不一致帧数。
@@ -44,6 +45,7 @@ class RoundStats:
 
     videos: int = 0
     frames: int = 0
+    skipped: int = 0
     mismatches: int = 0
     flagged: int = 0
     deduped: int = 0
@@ -53,7 +55,7 @@ class RoundStats:
     remaining: int = 0
 
 
-Counts = Tuple[int, int, int, int]
+Counts = Tuple[int, int, int, int, int]
 
 
 def _save_levels(video: Video, settings: Settings, index: int,
@@ -97,11 +99,13 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
                    vlx: VlxSeek, outbox: Path) -> Counts:
     """处理一个视频，把放行的 pt 漏检帧写入 outbox 指定的目录。
 
-    两侧识别用的是同一个帧对象，中间不落盘、不重新编码。
+    两侧识别用的是同一个帧对象，中间不落盘、不重新编码。画面与上一个
+    已检测帧几乎相同的抽样帧直接跳过，不送检测（VLX-Seek 单帧要几秒，
+    静止画面反复检测只是浪费时间）。
 
     Returns:
         (抽样帧数, 不一致帧数, 其中截断/报错帧数, 该保存但被去重
-        拦下、一组图都没存的帧数)。
+        拦下、一组图都没存的帧数, 画面重复未送检测的帧数)。
 
     Raises:
         VideoError: 视频打不开、解码失败或一帧都没有。
@@ -110,9 +114,13 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
     """
     dedupers = {model.name: Deduper(settings.hamming_threshold)
                 for model in settings.pt_models}
-    frames = mismatches = flagged = deduped = 0
+    seen = Deduper(settings.hamming_threshold)
+    frames = mismatches = flagged = deduped = skipped = 0
     for index, frame in iter_frames(video.path, settings.frame_interval):
         frames += 1
+        if not seen.should_upload(video.name, frame):
+            skipped += 1
+            continue
         pt_boxes = pt.predict(frame)
         result = vlx.predict(frame, settings.vlx_keywords)
         mismatch, wanted, saved = _save_levels(
@@ -123,7 +131,7 @@ def _process_video(video: Video, settings: Settings, pt: PtDetector,
         deduped += wanted and not saved
     if frames == 0:
         raise VideoError(f"视频里没有可解码的帧：{video.path}")
-    return frames, mismatches, flagged, deduped
+    return frames, mismatches, flagged, deduped, skipped
 
 
 def _flush(uploader: WebDavUploader, outbox: Path,
@@ -136,15 +144,16 @@ def _flush(uploader: WebDavUploader, outbox: Path,
 
 def _record(stats: RoundStats, video: Video, counts: Counts) -> None:
     """把一个视频的统计并入本轮统计并记日志。"""
-    frames, mismatches, flagged, deduped = counts
+    frames, mismatches, flagged, deduped, skipped = counts
     stats.videos += 1
     stats.frames += frames
+    stats.skipped += skipped
     stats.mismatches += mismatches
     stats.flagged += flagged
     stats.deduped += deduped
-    logger.info("完成 %s：抽样 %d 帧，不一致 %d（截断/报错 %d），"
-                "去重拦下 %d", video.rel, frames, mismatches, flagged,
-                deduped)
+    logger.info("完成 %s：抽样 %d 帧（画面重复跳过 %d），不一致 %d"
+                "（截断/报错 %d），去重拦下 %d", video.rel, frames,
+                skipped, mismatches, flagged, deduped)
 
 
 def _promote(staging: Path, outbox: Path) -> None:

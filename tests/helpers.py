@@ -26,6 +26,20 @@ def gray_frames(count: int, height: int = 48,
     return [np.full((height, width, 3), i, np.uint8) for i in range(count)]
 
 
+def step_frames(count: int, period: int = 60, height: int = 48,
+                width: int = 64) -> List[np.ndarray]:
+    """生成 count 帧左暗右亮的图，明暗分界每 period 帧右移一次。
+
+    按 period 抽样时相邻抽样帧的画面明显不同（不会被判为重复画面）。
+    """
+    frames = []
+    for i in range(count):
+        frame = np.zeros((height, width, 3), np.uint8)
+        frame[:, (i // period + 1) * 16:] = 255
+        frames.append(frame)
+    return frames
+
+
 def write_video(path: Path, frames: Sequence[np.ndarray]) -> Path:
     """把帧序列写成 mp4（mp4v 编码，30 帧/秒）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
