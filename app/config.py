@@ -41,7 +41,7 @@ class Settings:
     dock_sns: Tuple[str, ...]
     frame_interval: int
     run_time: Optional[datetime.time]
-    max_round_hours: float
+    max_round_hours: Optional[float]
     iou_threshold: float
     pt_models: Tuple[PtModel, ...]
     vlx_repo_dir: Path
@@ -220,9 +220,12 @@ def load_settings(path: Path) -> Settings:
     iou = _num(cp, "compare", "iou_threshold", float, 0.0)
     if not 0 < iou <= 1:
         raise ConfigError(f"[compare] iou_threshold 应在 (0, 1]，实际为 {iou}")
-    hours = _num(cp, "schedule", "max_round_hours", float, 0.0)
-    if hours <= 0:
-        raise ConfigError("[schedule] max_round_hours 必须大于 0")
+    # 留空表示不限时长：一轮一直跑到所有待处理视频检测完
+    hours = None
+    if _get(cp, "schedule", "max_round_hours"):
+        hours = _num(cp, "schedule", "max_round_hours", float, 0.0)
+        if hours <= 0:
+            raise ConfigError("[schedule] max_round_hours 必须大于 0")
     models = _load_pt_models(cp)
     return Settings(
         video_root=Path(_get(cp, "paths", "video_root")),
