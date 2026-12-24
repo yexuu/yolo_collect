@@ -103,19 +103,3 @@ def test_pt_name_unusable_as_dir_rejected(tmp_path: Path,
     path = _variant(tmp_path, "[pt:digits]", f"[pt:{name}]")
     with pytest.raises(ConfigError, match="pt:"):
         load_settings(path)
-
-
-@pytest.mark.parametrize("value", ["", "   "])
-def test_empty_max_round_hours_means_no_limit(tmp_path: Path,
-                                              value: str) -> None:
-    path = _variant(tmp_path, "max_round_hours = 8",
-                    f"max_round_hours ={value}")
-    assert load_settings(path).max_round_hours is None
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "abc"])
-def test_bad_max_round_hours_rejected(tmp_path: Path, value: str) -> None:
-    path = _variant(tmp_path, "max_round_hours = 8",
-                    f"max_round_hours = {value}")
-    with pytest.raises(ConfigError, match="max_round_hours"):
-        load_settings(path)

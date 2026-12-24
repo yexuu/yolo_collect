@@ -72,8 +72,7 @@ def _setup_logging(data_dir: Optional[Path]) -> None:
 def _run_scheduled(settings: Settings) -> None:
     """定时模式：每天到点跑一轮，永不返回。
 
-    任何时候只跑一轮。被时长上限暂停的一轮不立即续跑，等下一次到点；
-    未设时长上限时一轮跑到完，期间错过的执行时间不补跑。
+    任何时候只跑一轮。被时长上限暂停的一轮不立即续跑，等下一次到点。
     """
     while True:
         delay = seconds_until(datetime.datetime.now(), settings.run_time)
